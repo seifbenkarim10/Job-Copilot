@@ -2,7 +2,7 @@ import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Ollama } from '@langchain/ollama';
 import { OllamaEmbeddings } from '@langchain/ollama';
-import { Chroma } from '@langchain/community/vectorstores/chroma';
+import { QdrantVectorStore } from '@langchain/qdrant';
 import { Document } from '@langchain/core/documents';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { JobsFetcher } from './jobs.fetcher';
@@ -12,31 +12,36 @@ export class RagService implements OnModuleInit {
   private readonly logger = new Logger(RagService.name);
   private llm: Ollama;
   private embeddings: OllamaEmbeddings;
-  private vectorStore: Chroma;
+  private vectorDB: QdrantVectorStore;
   private isIndexed = false;
+  private model: string;
 
   constructor(
     private config: ConfigService,
     private jobsFetcher: JobsFetcher,
   ) {}
 
-  onModuleInit() {
-    const model = this.config.get<string>('ollama.model') ?? 'llama3.2';
-    const baseUrl =
-      this.config.get<string>('ollama.baseUrl') ?? 'http://localhost:11434';
-
-    this.llm = new Ollama({ baseUrl, model, temperature: 0.3 });
+  async onModuleInit() {
+    this.llm = new Ollama({
+      baseUrl: this.config.get<string>('ollama.baseUrl'),
+      model: 'llama3.2',
+      temperature: 0.3,
+    });
 
     // nomic-embed-text is the best local embedding model
     this.embeddings = new OllamaEmbeddings({
-      baseUrl,
+      baseUrl: 'http://localhost:11434',
       model: 'nomic-embed-text',
     });
 
-    this.vectorStore = new Chroma(this.embeddings, {
-      collectionName: 'jobs',
-      url: 'http://localhost:8000',
-    });
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment,@typescript-eslint/no-unsafe-call,@typescript-eslint/no-unsafe-member-access
+    this.vectorDB = await QdrantVectorStore.fromExistingCollection(
+      this.embeddings,
+      {
+        url: 'http://localhost:6335',
+        collectionName: 'jobs',
+      },
+    );
 
     this.logger.log('RAG service initialized');
   }
@@ -67,10 +72,10 @@ export class RagService implements OnModuleInit {
     }));
 
     // add in batches to avoid overwhelming Ollama
-    const batchSize = 20;
+    const batchSize = 5;
     for (let i = 0; i < documents.length; i += batchSize) {
       const batch = documents.slice(i, i + batchSize);
-      await this.vectorStore.addDocuments(batch);
+      await this.vectorDB.addDocuments(batch);
       this.logger.log(
         `Indexed batch ${i / batchSize + 1}/${Math.ceil(documents.length / batchSize)}`,
       );
@@ -99,7 +104,7 @@ export class RagService implements OnModuleInit {
     this.logger.log(`Query: ${question}`);
 
     // step 1: retrieve relevant jobs
-    const results = await this.vectorStore.similaritySearch(question, k);
+    const results = await this.vectorDB.similaritySearch(question, k);
     this.logger.log(`Retrieved ${results.length} relevant jobs`);
 
     if (!results.length) {
