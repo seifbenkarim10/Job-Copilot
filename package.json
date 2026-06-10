@@ -28,6 +28,7 @@
     "@nestjs/common": "^11.0.1",
     "@nestjs/config": "^4.0.4",
     "@nestjs/core": "^11.0.1",
+    "@nestjs/mongoose": "^11.0.4",
     "@nestjs/platform-express": "^11.0.1",
     "@qdrant/js-client-rest": "^1.18.0",
     "axios": "^1.17.0",
@@ -35,6 +36,7 @@
     "class-validator": "^0.15.1",
     "dotenv": "^16.6.1",
     "langchain": "^1.4.4",
+    "mongoose": "^9.7.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1"
   },
