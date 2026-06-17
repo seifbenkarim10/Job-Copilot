@@ -1,98 +1,324 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# 🤖 Job Copilot
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+A production-style AI microservice that sits on top of a job aggregation platform and answers natural language queries using **Retrieval Augmented Generation (RAG)**. Built to demonstrate how LLM capabilities can be layered onto existing backend infrastructure without replacing it.
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+> "I built the API. Then I added an AI layer on top of it."
 
-## Description
+---
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+## Why This Exists
 
-## Project setup
+Most AI demos use hardcoded data or toy datasets. This service uses **real job listings** — pulled directly from a live MongoDB database populated by a multi-source ingestion pipeline running on a queue-based scheduler.
 
-```bash
-$ npm install
+The goal was to answer a specific engineering question: *how do you make an LLM useful when it has no knowledge of your domain data?*
+
+The answer is RAG. This project is a clean, opinionated implementation of that pattern — built as a standalone microservice that works independently of the other services in the system.
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                        Job Copilot API                          │
+│                        Port 3002                                │
+│                                                                 │
+│   POST /chat          → Direct LLM (no retrieval)              │
+│   POST /rag/index     → Embed jobs into Qdrant                  │
+│   POST /rag/query     → RAG pipeline (retrieve + generate)      │
+│   GET  /rag/status    → Index health check                      │
+└──────────────┬──────────────────────────┬───────────────────────┘
+               │                          │
+               ▼                          ▼
+   ┌───────────────────┐      ┌───────────────────────┐
+   │   Ollama (local)  │      │   Qdrant Vector DB    │
+   │   llama3.2        │      │   Port 6333           │
+   │   nomic-embed-text│      │   jobs collection     │
+   └───────────────────┘      └───────────────────────┘
+                                          ▲
+                                          │ embeddings
+               ┌──────────────────────────┘
+               │
+   ┌───────────────────────┐
+   │   MongoDB             │
+   │   Port 27018          │
+   │   job-platform DB     │
+   │   (read-only access)  │
+   └───────────────────────┘
 ```
 
-## Compile and run the project
+### RAG Pipeline
 
-```bash
-# development
-$ npm run start
+```
+INDEXING (POST /rag/index):
+MongoDB jobs → jobToText() → nomic-embed-text → vectors → Qdrant
 
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
+QUERYING (POST /rag/query):
+User question → embed → Qdrant similarity search (top-k)
+             → retrieved job docs → LLM context window
+             → llama3.2 generates answer → return with sources
 ```
 
-## Run tests
+---
 
-```bash
-# unit tests
-$ npm run test
+## Design Decisions
 
-# e2e tests
-$ npm run test:e2e
+### Direct DB access over HTTP API calls
+The copilot reads directly from the job-platform MongoDB rather than calling the REST API. This makes the service **fully independent** — it runs even when job-platform is offline. The tradeoff is a read-only coupling to the database schema, which is acceptable given both services are maintained together.
 
-# test coverage
-$ npm run test:cov
+### Local LLM over cloud API
+Using Ollama with llama3.2 and nomic-embed-text keeps the entire stack offline-capable, cost-free for development, and avoids sending proprietary data to third-party APIs. The architecture is provider-agnostic — swapping to OpenAI or Anthropic requires changing one import and one config value.
+
+### Qdrant over Chroma
+Qdrant offers a production-ready REST API, persistent storage via Docker volumes, and better performance at scale. Chroma is simpler to start with but has less operational maturity. For a portfolio project that should reflect production thinking, Qdrant is the right choice.
+
+### k=5 retrieval default
+Retrieving 5 documents balances context quality against context window limits. Too few → the LLM misses relevant jobs. Too many → the prompt exceeds the model's effective context and answer quality degrades. This is exposed as a configurable parameter in the query DTO.
+
+### Batched indexing (20 jobs per batch)
+Embedding 200+ documents in a single call overwhelms the local Ollama instance. Batching at 20 keeps memory pressure manageable and allows progress logging — important for observability during a long indexing operation.
+
+---
+
+## Tech Stack
+
+| Layer | Technology | Purpose |
+|---|---|---|
+| Framework | NestJS | Modular service structure, DI |
+| LLM | Ollama + llama3.2 | Local language model, no API cost |
+| Embeddings | nomic-embed-text | Text → vector conversion |
+| Vector DB | Qdrant | Similarity search, persistent storage |
+| Database | MongoDB + Mongoose | Read job data from job-platform DB |
+| AI Framework | LangChain.js | LLM/embedding/vectorstore abstractions |
+| Config | @nestjs/config | Environment-based configuration |
+| Validation | class-validator | DTO input validation |
+
+---
+
+## API Reference
+
+### Chat (direct LLM — no retrieval)
+
+```http
+POST /api/v1/chat
+Content-Type: application/json
+
+{
+  "message": "What skills do I need to become a senior backend engineer?"
+}
 ```
 
-## Deployment
-
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
-
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
-
-```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+```json
+{
+  "reply": "...",
+  "model": "llama3.2"
+}
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+### RAG — Index jobs
 
-## Resources
+```http
+POST /api/v1/rag/index
+```
 
-Check out a few resources that may come in handy when working with NestJS:
+```json
+{
+  "indexed": 200
+}
+```
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+### RAG — Query with retrieval
 
-## Support
+```http
+POST /api/v1/rag/query
+Content-Type: application/json
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+{
+  "question": "What remote senior backend jobs are available?",
+  "k": 5
+}
+```
 
-## Stay in touch
+```json
+{
+  "answer": "Based on current listings, there are several remote senior backend positions...",
+  "sources": [
+    {
+      "title": "Senior Backend Engineer",
+      "company": "Stripe",
+      "applyUrl": "https://..."
+    }
+  ]
+}
+```
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+### RAG — Index status
+
+```http
+GET /api/v1/rag/status
+```
+
+```json
+{
+  "isIndexed": true
+}
+```
+
+---
+
+## RAG Limitations (the honest part)
+
+This project was built to understand RAG — including where it breaks down:
+
+**Retrieval misses** — if the user's question doesn't semantically match the job descriptions in the vector store, relevant jobs won't be retrieved. A question about "distributed systems" might miss a job titled "backend infrastructure engineer" even if the description is relevant.
+
+**Stale embeddings** — the vector index is a snapshot. New jobs added after indexing won't appear in results until `POST /rag/index` is called again. A production system would trigger re-indexing automatically after ingestion runs.
+
+**Context window limits** — increasing k retrieves more jobs but eventually exceeds the model's effective context window. Answer quality peaks around k=5–8 for llama3.2 and degrades beyond that.
+
+**Hallucination on thin context** — when retrieved jobs are only marginally relevant, the LLM may fill gaps with plausible-sounding but fabricated details. The system prompt instructs the model to acknowledge when data is insufficient, but this isn't foolproof.
+
+**These aren't bugs — they're the known trade-offs of the RAG pattern.** Understanding them is the point.
+
+---
+
+## Getting Started
+
+### Prerequisites
+- Node.js 18+
+- Docker + Docker Compose
+- Ollama installed
+
+### 1. Clone
+
+```bash
+git clone https://github.com/your-username/job-copilot.git
+cd job-copilot
+```
+
+### 2. Install
+
+```bash
+npm install
+```
+
+### 3. Pull models
+
+```bash
+ollama pull llama3.2
+ollama pull nomic-embed-text
+```
+
+### 4. Configure
+
+```bash
+cp .env.example .env
+```
+
+```env
+PORT=3002
+MONGODB_URI=mongodb://localhost:27018/job-platform
+OLLAMA_BASE_URL=http://localhost:11434
+OLLAMA_MODEL=llama3.2
+```
+
+### 5. Start infrastructure
+
+```bash
+# start Qdrant
+docker compose up -d
+
+# start Ollama
+ollama serve
+```
+
+### 6. Run
+
+```bash
+npm run start:dev
+```
+
+### 7. Index and query
+
+```bash
+# build the vector index (2-5 minutes)
+curl -X POST http://localhost:3002/api/v1/rag/index
+
+# query with real data
+curl -X POST http://localhost:3002/api/v1/rag/query \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What remote NestJS jobs are available above 100k?"}'
+```
+
+---
+
+## Project Structure
+
+```
+src/
+├── app.module.ts
+├── main.ts
+├── config/
+│   └── configuration.ts
+└── modules/
+    ├── chat/
+    │   ├── dto/
+    │   │   └── chat.dto.ts
+    │   ├── chat.service.ts        ← direct LLM calls
+    │   ├── chat.controller.ts
+    │   └── chat.module.ts
+    └── rag/
+        ├── dto/
+        │   └── query.dto.ts
+        ├── schemas/
+        │   ├── job.schema.ts      ← read-only, mirrors job-platform
+        │   ├── company.schema.ts
+        │   └── skill.schema.ts
+        ├── jobs.fetcher.ts        ← fetches + formats jobs from MongoDB
+        ├── rag.service.ts         ← indexing + retrieval + generation
+        ├── rag.controller.ts
+        └── rag.module.ts
+```
+
+---
+
+## Part of a Larger System
+
+This service is the third microservice in a distributed job platform:
+
+| Service | Port | Purpose |
+|---|---|---|
+| [job-platform](https://github.com/your-username/job-platform) | 3000 | Job aggregation API, search, ingestion pipeline |
+| [auth-service](https://github.com/your-username/auth-service) | 3001 | Standalone JWT authentication |
+| **job-copilot** (this) | 3002 | AI-powered job search via RAG |
+
+Each service is independently deployable, owns its own data layer, and communicates over HTTP.
+
+---
+
+## Roadmap
+
+- [ ] Conversation memory — multi-turn chat with context retention
+- [ ] LangChain chains — resume analysis against job descriptions
+- [ ] LangGraph agents — LLM decides which tool to call (search, filter, compare)
+- [ ] Auto re-indexing — trigger after job-platform ingestion completes
+- [ ] Resume upload — embed and store user resumes for matching
+- [ ] Streaming responses — stream LLM output token by token
+
+---
+
+## Scripts
+
+```bash
+npm run start:dev     # development with hot reload
+npm run build         # compile TypeScript
+npm run start:prod    # run compiled build
+npm run lint          # ESLint
+```
+
+---
 
 ## License
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+MIT
+EOF
